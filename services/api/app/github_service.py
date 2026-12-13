@@ -256,6 +256,23 @@ class GitHubService:
             priority = 3
         return priority, path.count("/"), path
 
+    def _bootstrap_empty_repository(self, client: httpx.Client, api: str, base_branch: str) -> str:
+        """Make the first commit of an empty repository and return its SHA.
+
+        GitHub's Git Data API (blobs/trees/commits) answers 409 "Git Repository is
+        empty" until a commit exists, so the Contents API must create the first one.
+        It puts the commit on the repository's default branch.
+        """
+        response = client.put(f"{api}/contents/.gitkeep", json={
+            "message": "Initialize repository for ForgeFlow task",
+            "content": base64.b64encode(b"\n").decode("ascii"),
+        })
+        if response.status_code not in {422}:  # 422: a concurrent request already created it
+            self._raise_response(response)
+        ref = client.get(f"{api}/git/ref/heads/{quote(base_branch, safe='')}")
+        self._raise_response(ref)
+        return ref.json()["object"]["sha"]
+
     def create_draft_pr(self, repository: str, task_id: str, description: str, changes: list[dict[str, Any]], base_branch: str, base_sha: str | None = None, owner_id: str | None = None, base_is_empty: bool = False) -> dict[str, str]:
         if owner_id is None:
             raise GitHubIntegrationError("A connected GitHub account is required to open a pull request")
@@ -279,20 +296,7 @@ class GitHubService:
                 if existing_base.status_code == 200:
                     base_sha = existing_base.json()["object"]["sha"]
                 else:
-                    empty_blob = client.post(f"{api}/git/blobs", json={"content": "", "encoding": "utf-8"})
-                    self._raise_response(empty_blob)
-                    initial_tree = client.post(f"{api}/git/trees", json={"tree": [{"path": ".gitkeep", "mode": "100644", "type": "blob", "sha": empty_blob.json()["sha"]}]})
-                    self._raise_response(initial_tree)
-                    initial_commit = client.post(f"{api}/git/commits", json={"message": "Initialize repository for ForgeFlow task", "tree": initial_tree.json()["sha"], "parents": []})
-                    self._raise_response(initial_commit)
-                    base_sha = initial_commit.json()["sha"]
-                    initial_ref = client.post(f"{api}/git/refs", json={"ref": f"refs/heads/{base_branch}", "sha": base_sha})
-                    if initial_ref.status_code == 422:
-                        existing_base = client.get(f"{api}/git/ref/heads/{quote(base_branch, safe='')}")
-                        self._raise_response(existing_base)
-                        base_sha = existing_base.json()["object"]["sha"]
-                    else:
-                        self._raise_response(initial_ref)
+                    base_sha = self._bootstrap_empty_repository(client, api, base_branch)
             elif not base_sha:
                 base_ref_response = client.get(f"{api}/git/ref/heads/{quote(base_branch, safe='')}")
                 self._raise_response(base_ref_response)
